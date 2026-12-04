@@ -88,6 +88,10 @@ def _find_item(client: JellyfinClient, is_movie: bool, library_ids: list,
                 params['years'] = str(year)
 
             items = client.get_items(params)
+            # MTVF patch: show what the search returns
+            logger.info(f"Jellyfin search in library {library_id}: {len(items)} {item_type} items, "
+                        f"imdb {imdb_id!r} tvdb {tvdb_id!r} title {title!r}, "
+                        f"first ids {[i.get('ProviderIds') for i in items[:2]]}")
 
             # Single pass: check IDs first, remember title match as fallback
             title_match = None
@@ -105,7 +109,7 @@ def _find_item(client: JellyfinClient, is_movie: bool, library_ids: list,
             if title_match:
                 return title_match
         except Exception as e:
-            logger.debug(f"Error searching library {library_id}: {e}")
+            logger.info(f"Error searching library {library_id}: {e!r}")   # MTVF patch: was debug
             continue
 
     return None
@@ -156,24 +160,40 @@ def jellyfin_refresh_item(imdb_id: str = None, is_movie: bool = True, season: in
 
         immediate = settings.jellyfin.get('refresh_method', 'immediate') == 'immediate'
 
+        # MTVF patch: Jellyfin 12 returns provider ids reliably only for a year-filtered query (without it 1,110
+        # items, 20 with ids); the callers pass no year, so take it from Bazarr's own database
+        if not year:
+            year = _year_from_db(is_movie, imdb_id, tmdb_id, tvdb_id)
+
         if is_movie:
             item = _find_item(client, is_movie=True, library_ids=library_ids,
                               imdb_id=imdb_id, tmdb_id=tmdb_id, title=title, year=year)
             if item:
-                _refresh_or_report(client, immediate, item_id=item['Id'], path=item.get('Path'))
+                if immediate:
+                    _refresh_default(client, item['Id'], recursive=False)      # MTVF patch: Default mode
+                else:
+                    _refresh_or_report(client, immediate, item_id=item['Id'], path=item.get('Path'))
                 logger.info(f"Refreshed movie in Jellyfin: {item.get('Path', item['Id'])}")
                 return
         else:
             series = _find_item(client, is_movie=False, library_ids=library_ids,
                                 imdb_id=imdb_id, tvdb_id=tvdb_id, title=title, year=year)
+            # MTVF patch: log what was found; a found series is never thrown away for a full library update
+            logger.info(f"Jellyfin lookup: series {series.get('Id') if series else None} "
+                        f"season {season!r} episode {episode!r}")
+            if series and immediate:
+                episode_id = (_find_episode(client, series['Id'], int(season), int(episode))
+                              if season is not None and episode is not None else None)
+                if episode_id:
+                    _refresh_default(client, episode_id, recursive=False)
+                    logger.info(f"Refreshed episode in Jellyfin (immediate): S{int(season):02d}E{int(episode):02d}")
+                else:
+                    _refresh_default(client, series['Id'], recursive=True)
+                    logger.info(f"Episode not matched, refreshed the series in Jellyfin: {series.get('Path')}")
+                return
             if series and season is not None and episode is not None:
                 if immediate:
-                    episode_id = _find_episode(client, series['Id'], season, episode)
-                    if episode_id:
-                        client.refresh_item(episode_id)
-                        logger.info(f"Refreshed episode in Jellyfin (immediate): "
-                                    f"S{season:02d}E{episode:02d}")
-                        return
+                    pass
                 else:
                     _refresh_or_report(client, immediate, path=series.get('Path'))
                     logger.info(f"Reported series update to Jellyfin (async): "
@@ -191,6 +211,35 @@ def jellyfin_refresh_item(imdb_id: str = None, is_movie: bool = True, season: in
             jellyfin_update_library(get_jellyfin_client(), is_movie)
         except Exception:
             logger.error("Failed to refresh Jellyfin library as fallback")
+
+
+def _year_from_db(is_movie: bool, imdb_id=None, tmdb_id=None, tvdb_id=None):
+    # MTVF patch: year of the movie/series from Bazarr's database, None if unknown
+    try:
+        from app.database import TableMovies, TableShows, database, select
+        if is_movie:
+            cond = TableMovies.tmdbId == tmdb_id if tmdb_id else TableMovies.imdbId == imdb_id
+            row = database.execute(select(TableMovies.year).where(cond)).first()
+        else:
+            cond = TableShows.tvdbId == tvdb_id if tvdb_id else TableShows.imdbId == imdb_id
+            row = database.execute(select(TableShows.year).where(cond)).first()
+        year = int(str(row[0])[:4]) if row and row[0] else None
+        logger.info(f"Jellyfin lookup year from Bazarr database: {year}")
+        return year
+    except Exception as e:
+        logger.info(f"Jellyfin lookup: no year from Bazarr database: {e!r}")
+        return None
+
+
+def _refresh_default(client: JellyfinClient, item_id: str, recursive: bool) -> None:
+    # MTVF patch: "Default" re-probes the media and picks up new external subtitles; "ValidationOnly" does not
+    client.post(f'/Items/{item_id}/Refresh', params={
+        'Recursive': 'true' if recursive else 'false',
+        'metadataRefreshMode': 'Default',
+        'imageRefreshMode': 'Default',
+        'replaceAllMetadata': 'false',
+        'replaceAllImages': 'false',
+    })
 
 
 def _refresh_or_report(client: JellyfinClient, immediate: bool,
